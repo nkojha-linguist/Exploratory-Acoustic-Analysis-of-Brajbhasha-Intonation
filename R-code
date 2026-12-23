@@ -1,0 +1,417 @@
+# ==============================================================================
+# Brajbhasha Intonation Analysis Pipeline (16-Condition Role-Aware Script)
+# Input:  Merged Excel file containing the 16 finalized conditions:
+#   - 3-AP SOV frames: BF-Dec, PQ, Wh-Q(S/O/V), NF(S/O/V), CF(S/O/V), EC(S/O)
+#   - 4-AP Negation:   Neg(S), Neg(O), Neg(V)
+# ==============================================================================
+
+required_pkgs <- c("readxl", "dplyr", "tidyr", "ggplot2", "mgcv", "itsadug",
+                   "lme4", "lmerTest", "emmeans", "stringr", "writexl", "tibble")
+to_install <- required_pkgs[!required_pkgs %in% installed.packages()[, "Package"]]
+if (length(to_install) > 0) install.packages(to_install)
+
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(mgcv)
+library(itsadug)
+library(lme4)
+library(lmerTest)
+library(emmeans)
+library(stringr)
+library(writexl)
+library(tibble)
+
+# 1. Import merged Excel spreadsheet
+file_path <- "D:/Extracted Praat data of Braj Intonation.xlsx"
+out_dir   <- "D:/R_outputs_Brajbhasha_Intonation/"
+if (!dir.exists(out_dir)) dir.create(out_dir, recursive = TRUE)
+
+df_raw <- read_excel(file_path, na = c("NA", "", "undefined", "--undefined--"))
+
+cat("Raw loaded rows:", nrow(df_raw), "\n")
+
+# 2. Clean data and map syntactic roles
+df_wide <- df_raw %>%
+  mutate(
+    speaker     = factor(speaker),
+    gender      = factor(gender),
+    sentence_id = str_trim(as.character(sentence_id)),
+    cond_key    = str_replace_all(sentence_id, "\\s+", ""),
+    rep         = factor(rep),
+    ap_index    = as.integer(ap_index),
+    ap_label    = factor(ap_label),
+    rel_dur     = duration_ms / ip_dur_ms,
+    f0_range_st = f0_max_st - f0_min_st,
+    
+    # Grammatical / Prosodic Role Mapping (per revised Table I)
+    ap_role = case_when(
+      # A. 4-AP Neg (S): [beldar nai] [na] [bilaiya] [mangai]
+      cond_key %in% c("Neg(S)", "Neg-S") & ap_index == 1 ~ "Subj",
+      cond_key %in% c("Neg(S)", "Neg-S") & ap_index == 2 ~ "Neg",
+      cond_key %in% c("Neg(S)", "Neg-S") & ap_index == 3 ~ "Obj",
+      cond_key %in% c("Neg(S)", "Neg-S") & ap_index == 4 ~ "Verb",
+      
+      # B. 4-AP Neg (O): [beldar nai] [bilaiya] [na] [mangai]
+      cond_key %in% c("Neg(O)", "Neg-O") & ap_index == 1 ~ "Subj",
+      cond_key %in% c("Neg(O)", "Neg-O") & ap_index == 2 ~ "Obj",
+      cond_key %in% c("Neg(O)", "Neg-O") & ap_index == 3 ~ "Neg",
+      cond_key %in% c("Neg(O)", "Neg-O") & ap_index == 4 ~ "Verb",
+      
+      # C. 4-AP Neg (V): [beldar nai] [bilaiya] [mangai] [naai]
+      cond_key %in% c("Neg(V)", "Neg-V") & ap_index == 1 ~ "Subj",
+      cond_key %in% c("Neg(V)", "Neg-V") & ap_index == 2 ~ "Obj",
+      cond_key %in% c("Neg(V)", "Neg-V") & ap_index == 3 ~ "Verb",
+      cond_key %in% c("Neg(V)", "Neg-V") & ap_index == 4 ~ "Neg",
+      
+      # D. All 3-AP SOV frames (BF-Dec, PQ, Wh-Q, NF, CF, EC)
+      ap_index == 1 ~ "Subj",
+      ap_index == 2 ~ "Obj",
+      ap_index == 3 ~ "Verb",
+      TRUE ~ paste0("AP", ap_index)
+    ),
+    ap_role     = factor(ap_role, levels = c("Subj", "Obj", "Verb", "Neg")),
+    sentence_id = factor(sentence_id),
+    token_id    = interaction(speaker, sentence_id, rep, ap_index, drop = TRUE)
+  ) %>%
+  filter(
+    is.na(f0_min_st) | (f0_min_st > -15 & f0_min_st < 15),
+    is.na(f0_max_st) | (f0_max_st > -15 & f0_max_st < 20)
+  ) %>%
+  droplevels()
+
+cat("Analyzed rows:", nrow(df_wide), "\n")
+cat("\n--- Role Mapping Check (sentence_id x ap_index -> ap_role) ---\n")
+print(table(df_wide$sentence_id, paste0(df_wide$ap_index, ":", df_wide$ap_role)))
+
+# 3. Pivot semitone contour columns (f0_st_p1 ... f0_st_p10) to long format
+df_long <- df_wide %>%
+  pivot_longer(
+    cols         = matches("^f0_st_p\\d+$"),
+    names_to     = "norm_point",
+    names_prefix = "f0_st_p",
+    values_to    = "f0_st"
+  ) %>%
+  mutate(
+    norm_point = as.integer(norm_point),
+    ap_time    = (norm_point - 1) / (max(norm_point, na.rm = TRUE) - 1),
+    utt_time   = (ap_index - 1) + ap_time
+  ) %>%
+  filter(!is.na(f0_st), f0_st > -15, f0_st < 20) %>%
+  arrange(speaker, sentence_id, rep, ap_index, norm_point)
+
+# ==============================================================================
+# 4. DESCRIPTIVE, PUBLICATION-READY CONTOUR PLOTS
+# ==============================================================================
+
+plot_by_role <- function(data, cond_keys, title_text, subtitle_text, file_name,
+                         roles = c("Subj", "Obj", "Verb"),
+                         role_labels = c(Subj = "AP: Subject\n(beld̪ɑɾ nɛ / kɔn nɛ)",
+                                         Obj  = "AP: Object\n(bɪlɐɪjɑ / kɑ)",
+                                         Verb = "AP: Verb\n(mɐŋɑi / kɑ kɐri)",
+                                         Neg  = "AP: Negation\n(nɑ / nɑɛ)"),
+                         width = 7.2, height = 3.2) {
+  
+  sub_df <- data %>%
+    filter(cond_key %in% cond_keys, ap_role %in% roles) %>%
+    droplevels() %>%
+    group_by(sentence_id, ap_role, ap_time) %>%
+    summarise(
+      mean_st = mean(f0_st, na.rm = TRUE),
+      se_st   = sd(f0_st, na.rm = TRUE) / sqrt(n()),
+      .groups = "drop"
+    )
+  
+  if (nrow(sub_df) == 0) {
+    warning("No matching rows for: ", paste(cond_keys, collapse = ", "))
+    return(NULL)
+  }
+  
+  p <- ggplot(sub_df, aes(x = ap_time, y = mean_st, color = sentence_id, fill = sentence_id)) +
+    geom_hline(yintercept = 0, linetype = "dotted", color = "grey55", linewidth = 0.4) +
+    geom_ribbon(aes(ymin = mean_st - se_st, ymax = mean_st + se_st), alpha = 0.16, color = NA) +
+    geom_line(linewidth = 0.95) +
+    facet_wrap(~ ap_role, nrow = 1, labeller = as_labeller(role_labels)) +
+    scale_x_continuous(breaks = c(0, 0.5, 1), labels = c("0%", "50%", "100%")) +
+    labs(
+      title    = title_text,
+      subtitle = subtitle_text,
+      x        = "Normalized Time within Accentual Phrase (%)",
+      y        = expression(F[0]~"(ST re: speaker median)"),
+      color    = "Condition",
+      fill     = "Condition"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(
+      legend.position  = "bottom",
+      panel.grid.minor = element_blank(),
+      strip.background = element_rect(fill = "grey94", color = "grey70"),
+      strip.text       = element_text(face = "bold", size = 8.5),
+      plot.title       = element_text(face = "bold", size = 11),
+      plot.subtitle    = element_text(size = 8.5, color = "grey30")
+    )
+  
+  ggsave(file.path(out_dir, file_name), p, device = cairo_pdf, width = width, height = height)
+  print(p)
+}
+
+plot_sequential <- function(data, cond_key_target, title_text, subtitle_text,
+                            x_labels, file_name, width = 6.5, height = 3.0) {
+  
+  sub_df <- data %>%
+    filter(cond_key == cond_key_target) %>%
+    group_by(sentence_id, ap_index, ap_role, utt_time) %>%
+    summarise(
+      mean_st = mean(f0_st, na.rm = TRUE),
+      se_st   = sd(f0_st, na.rm = TRUE) / sqrt(n()),
+      .groups = "drop"
+    )
+  
+  if (nrow(sub_df) == 0) {
+    warning("No matching rows for sequential plot: ", cond_key_target)
+    return(NULL)
+  }
+  
+  max_ap <- max(sub_df$ap_index)
+  breaks_pos <- seq(0.5, max_ap - 0.5, by = 1)
+  
+  p <- ggplot(sub_df, aes(x = utt_time, y = mean_st)) +
+    geom_hline(yintercept = 0, linetype = "dotted", color = "grey55", linewidth = 0.4) +
+    geom_vline(xintercept = seq(1, max_ap - 1, by = 1), linetype = "dashed", color = "grey60", linewidth = 0.45) +
+    geom_ribbon(aes(ymin = mean_st - se_st, ymax = mean_st + se_st), fill = "#2b6cb0", alpha = 0.18) +
+    geom_line(color = "#2b6cb0", linewidth = 1.0) +
+    scale_x_continuous(breaks = breaks_pos, labels = x_labels) +
+    labs(
+      title    = title_text,
+      subtitle = subtitle_text,
+      x        = "Sequential Accentual Phrases (AP boundaries shown by dashed lines)",
+      y        = expression(F[0]~"(ST re: speaker median)")
+    ) +
+    theme_bw(base_size = 10) +
+    theme(
+      panel.grid.minor = element_blank(),
+      plot.title       = element_text(face = "bold", size = 11),
+      plot.subtitle    = element_text(size = 8.5, color = "grey30")
+    )
+  
+  ggsave(file.path(out_dir, file_name), p, device = cairo_pdf, width = width, height = height)
+  print(p)
+}
+
+# --- Generate All Descriptive F0 Figures ---
+
+plot_by_role(
+  df_long, c("BF-Dec", "PQ", "Wh-Q(S)", "Wh-Q-S", "Wh-Q(O)", "Wh-Q-O", "Wh-Q(V)", "Wh-Q-V"),
+  title_text    = "Sentence Modality Contrasts in Brajbhasha",
+  subtitle_text = "Declarative vs. Polar Question vs. Wh-Questions (aligned by syntactic role; Mean ± SE)",
+  file_name     = "fig1_modality_contrasts.pdf"
+)
+
+plot_by_role(
+  df_long, c("BF-Dec", "NF(S)", "NF-S", "NF(O)", "NF-O", "NF(V)", "NF-V"),
+  title_text    = "Pragmatic Narrow Focus vs. Broad-Focus Declarative",
+  subtitle_text = "Immediate affirmative answers to preceding wh-questions (Mean ± SE)",
+  file_name     = "fig2_narrow_focus.pdf"
+)
+
+plot_by_role(
+  df_long, c("PQ", "CF(S)", "CF-S", "CF(O)", "CF-O", "CF(V)", "CF-V"),
+  title_text    = "Contrastive Focus in Polar Questions",
+  subtitle_text = "Polar questions elicited with elliptical alternatives (Mean ± SE)",
+  file_name     = "fig3_contrastive_focus_pq.pdf"
+)
+
+plot_by_role(
+  df_long, c("BF-Dec", "EC(S)", "EC-S", "EC(O)", "EC-O"),
+  title_text    = "Morphological Focus (Emphatic -ī Clitic) vs. BF-Dec",
+  subtitle_text = "Aligned by syntactic role: Subj, Obj, and Verb (Mean ± SE)",
+  roles         = c("Subj", "Obj", "Verb"),
+  file_name     = "fig4_morphological_focus.pdf"
+)
+
+plot_by_role(
+  df_long, c("BF-Dec", "Neg(S)", "Neg-S", "Neg(O)", "Neg-O", "Neg(V)", "Neg-V"),
+  title_text    = "Negation–Focus Interaction vs. Broad-Focus Declarative",
+  subtitle_text = "Role-aligned contours separating the shifting negative particle nɑ/nɑɛ from S, O, V (Mean ± SE)",
+  roles         = c("Subj", "Obj", "Verb", "Neg"),
+  file_name     = "fig5_negation_role_aligned.pdf",
+  width = 8.0, height = 3.2
+)
+
+plot_sequential(df_long, "Neg(S)", "Subject Negation Neg (S): Full 4-AP Contour",
+                "Negative particle nɑ follows Subject (AP2)",
+                c("AP1: Subj\nbeld̪ɑɾ nɛ", "AP2: Neg\nnɑ", "AP3: Obj\nbɪlɐɪjɑ", "AP4: Verb\nmɐŋɑi"),
+                "fig6a_seq_Neg_S.pdf")
+
+plot_sequential(df_long, "Neg(O)", "Object Negation Neg (O): Full 4-AP Contour",
+                "Negative particle nɑ follows Object (AP3)",
+                c("AP1: Subj\nbeld̪ɑɾ nɛ", "AP2: Obj\nbɪlɐɪjɑ", "AP3: Neg\nnɑ", "AP4: Verb\nmɐŋɑi"),
+                "fig6b_seq_Neg_O.pdf")
+
+plot_sequential(df_long, "Neg(V)", "Verb Negation Neg (V): Full 4-AP Contour",
+                "Negative particle nɑɛ follows Verb (AP4)",
+                c("AP1: Subj\nbeld̪ɑɾ nɛ", "AP2: Obj\nbɪlɐɪjɑ", "AP3: Verb\nmɐŋɑi", "AP4: Neg\nnɑɛ"),
+                "fig6c_seq_Neg_V.pdf")
+
+# ==============================================================================
+# 4B. AP DURATION PLOT (Mean ± SE in ms across Subj | Obj | Verb)
+# ==============================================================================
+
+dur_plot_df <- df_wide %>%
+  filter(ap_role %in% c("Subj", "Obj", "Verb")) %>%
+  group_by(sentence_id, ap_role) %>%
+  summarise(
+    mean_dur = mean(duration_ms, na.rm = TRUE),
+    se_dur   = sd(duration_ms, na.rm = TRUE) / sqrt(n()),
+    .groups  = "drop"
+  )
+
+p_dur <- ggplot(dur_plot_df, aes(x = sentence_id, y = mean_dur, color = ap_role)) +
+  geom_pointrange(
+    aes(ymin = mean_dur - se_dur, ymax = mean_dur + se_dur),
+    size = 0.45, linewidth = 0.7
+  ) +
+  facet_wrap(~ ap_role, nrow = 1, scales = "free_x",
+             labeller = as_labeller(c(Subj = "AP: Subject", Obj = "AP: Object", Verb = "AP: Verb"))) +
+  coord_flip() +
+  labs(
+    title    = "Accentual Phrase (AP) Duration Across All 16 Conditions",
+    subtitle = "Mean ± SE duration (ms) aligned by syntactic role",
+    x        = "Condition",
+    y        = "AP Duration (ms)"
+  ) +
+  theme_bw(base_size = 9.5) +
+  theme(
+    legend.position  = "none",
+    panel.grid.minor = element_blank(),
+    strip.background = element_rect(fill = "grey94", color = "grey70"),
+    strip.text       = element_text(face = "bold", size = 9),
+    plot.title       = element_text(face = "bold", size = 11),
+    plot.subtitle    = element_text(size = 8.5, color = "grey30")
+  )
+
+ggsave(file.path(out_dir, "fig8_ap_duration_by_role.pdf"), p_dur,
+       device = cairo_pdf, width = 7.6, height = 4.2)
+print(p_dur)
+
+# ==============================================================================
+# 5. GAMM ANALYSIS — Broad-Focus Declarative (BF-Dec) vs Polar Question (PQ)
+# ==============================================================================
+
+mod_df <- df_long %>%
+  filter(cond_key %in% c("BF-Dec", "PQ"), ap_role %in% c("Subj", "Obj", "Verb")) %>%
+  droplevels() %>%
+  mutate(
+    sentence_id = relevel(sentence_id, ref = "BF-Dec"),
+    start_event = (norm_point == 1)
+  )
+
+if (nrow(mod_df) > 0 && length(unique(mod_df$sentence_id)) == 2) {
+  m0 <- bam(
+    f0_st ~ sentence_id +
+      s(utt_time, by = sentence_id, k = 12, bs = "cr") +
+      s(utt_time, speaker, bs = "fs", m = 1, k = 6),
+    data = mod_df, method = "fREML", discrete = TRUE
+  )
+  rho_est <- start_value_rho(m0)
+  
+  m_gam <- bam(
+    f0_st ~ sentence_id +
+      s(utt_time, by = sentence_id, k = 12, bs = "cr") +
+      s(utt_time, speaker, bs = "fs", m = 1, k = 6),
+    data = mod_df, AR.start = mod_df$start_event, rho = rho_est,
+    method = "fREML", discrete = TRUE
+  )
+  
+  cat("\n--- GAMM Summary: BF-Dec vs PQ ---\n")
+  print(summary(m_gam))
+  
+  cairo_pdf(file.path(out_dir, "fig7_gamm_diff_PQ_vs_BFDec.pdf"), width = 6.0, height = 3.2)
+  plot_diff(
+    m_gam, view = "utt_time",
+    comp = list(sentence_id = c("PQ", "BF-Dec")),
+    xlab = "Normalized Utterance Time (AP1: Subj | AP2: Obj | AP3: Verb)",
+    ylab = "Estimated Difference (ST)",
+    main = "GAMM Difference Smooth: PQ minus BF-Dec"
+  )
+  abline(v = c(1, 2), lty = 2, col = "grey50")
+  dev.off()
+}
+
+# ==============================================================================
+# 6. ROLE-ALIGNED LINEAR MIXED-EFFECTS MODELS (Duration, Rel. Duration, Peak F0, Alignment)
+# ==============================================================================
+
+df_lmm_sov <- df_wide %>%
+  filter(ap_role %in% c("Subj", "Obj", "Verb")) %>%
+  droplevels()
+
+if (nrow(df_lmm_sov) > 0 && length(unique(df_lmm_sov$sentence_id)) > 1) {
+  # A. Raw AP Duration (ms)
+  lmm_dur <- lmer(duration_ms ~ sentence_id * ap_role + (1 | speaker) + (1 | rep), data = df_lmm_sov)
+  cat("\n--- LMM: Duration (ms) across Subj / Obj / Verb ---\n")
+  print(anova(lmm_dur))
+  
+  # B. Relative AP Duration (AP / IP duration, controlling for speech rate)
+  lmm_reldur <- lmer(rel_dur ~ sentence_id * ap_role + (1 | speaker) + (1 | rep), data = df_lmm_sov)
+  cat("\n--- LMM: Relative Duration (AP/IP) across Subj / Obj / Verb ---\n")
+  print(anova(lmm_reldur))
+  
+  # Tukey-adjusted pairwise contrasts for Duration & Relative Duration within each AP role
+  dur_pw    <- as.data.frame(emmeans(lmm_dur, pairwise ~ sentence_id | ap_role)$contrasts)
+  reldur_pw <- as.data.frame(emmeans(lmm_reldur, pairwise ~ sentence_id | ap_role)$contrasts)
+  
+  cat("\n--- Pairwise Contrasts vs. BF-Dec: Raw Duration (ms) ---\n")
+  print(dur_pw %>% filter(grepl("BF-Dec", contrast)) %>% select(ap_role, contrast, estimate, SE, p.value))
+  
+  # C. Peak F0 (ST re: speaker median)
+  lmm_max <- lmer(f0_max_st ~ sentence_id * ap_role + (1 | speaker) + (1 | rep), data = df_lmm_sov)
+  cat("\n--- LMM: Peak F0 (ST re: median) across Subj / Obj / Verb ---\n")
+  print(anova(lmm_max))
+  
+  # D. Relative Peak Position (0-1)
+  lmm_align <- lmer(max_rel_pos ~ sentence_id * ap_role + (1 | speaker) + (1 | rep), data = df_lmm_sov)
+  cat("\n--- LMM: Relative Peak Position (0-1) across Subj / Obj / Verb ---\n")
+  print(anova(lmm_align))
+  
+  # Summary table for all 16 active conditions
+  summary_tbl <- df_wide %>%
+    group_by(sentence_id, ap_index, ap_role) %>%
+    summarise(
+      n           = n(),
+      dur_mean_ms = round(mean(duration_ms, na.rm = TRUE), 1),
+      dur_sd_ms   = round(sd(duration_ms, na.rm = TRUE), 1),
+      rel_dur_pct = round(mean(rel_dur, na.rm = TRUE) * 100, 1),
+      f0_min_st   = round(mean(f0_min_st, na.rm = TRUE), 2),
+      f0_max_st   = round(mean(f0_max_st, na.rm = TRUE), 2),
+      peak_rel    = round(mean(max_rel_pos, na.rm = TRUE), 2),
+      .groups     = "drop"
+    )
+  
+  write.table(
+    summary_tbl,
+    file      = file.path(out_dir, "braj_role_aligned_summary_table.txt"),
+    sep       = "\t", row.names = FALSE, quote = FALSE
+  )
+}
+
+# 7. Export all descriptive, omnibus ANOVA, and pairwise tables to Excel
+sheets_list <- list(
+  Descriptive_Summary     = summary_tbl,
+  LMM_Duration_ANOVA      = as.data.frame(anova(lmm_dur))    |> rownames_to_column("Effect"),
+  LMM_RelDuration_ANOVA   = as.data.frame(anova(lmm_reldur)) |> rownames_to_column("Effect"),
+  Dur_Pairwise_Contrasts  = dur_pw,
+  RelDur_Pairwise         = reldur_pw,
+  LMM_PeakF0_ANOVA        = as.data.frame(anova(lmm_max))    |> rownames_to_column("Effect"),
+  LMM_Alignment_ANOVA     = as.data.frame(anova(lmm_align))  |> rownames_to_column("Effect")
+)
+
+if (exists("m_gam")) {
+  gam_sum <- summary(m_gam)
+  sheets_list$GAMM_Parametric <- as.data.frame(gam_sum$p.table) |> rownames_to_column("Term")
+  sheets_list$GAMM_Smooths    <- as.data.frame(gam_sum$s.table) |> rownames_to_column("Smooth")
+}
+
+write_xlsx(sheets_list, path = file.path(out_dir, "updated_braj_statistical_results.xlsx"))
+cat("\nSaved all PDF plots (including fig8_ap_duration_by_role.pdf) and updated_braj_statistical_results.xlsx to:", out_dir, "\n")
